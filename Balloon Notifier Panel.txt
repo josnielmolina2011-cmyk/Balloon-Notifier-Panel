@@ -1,0 +1,370 @@
+onst { Client, GatewayIntentBits, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, ModalBuilder, TextInputBuilder, TextInputStyle, SlashCommandBuilder } = require('discord.js');
+const axios = require('axios');
+require('dotenv').config();
+
+const client = new Client({
+    intents: [
+        GatewayIntentBits.Guilds,
+        GatewayIntentBits.GuildMessages,
+        GatewayIntentBits.MessageContent,
+        GatewayIntentBits.GuildMembers
+    ]
+});
+
+// ==================== YOUR CONFIG ====================
+const PRIVATE_CHANNEL_ID = '1490796155150532819';
+const LOG_CHANNEL_ID = '1489464394814591157';
+
+const PREMIUM_PRICE_PER_HOUR = 7;
+const MIN_HOURS = 2;
+const MAX_PREMIUM_SLOTS = 4;
+const AUCTION_SLOT_DURATION_HOURS = 2;
+const AUCTION_MIN_BID_PER_HOUR = 8;
+const AUCTION_DURATION_MINUTES = 10; // Change to longer (e.g. 60) in production
+
+// Your wallets
+const WALLETS = {
+    LTC: 'LbzntoUPgwgy88aZVcXuzhqkXmRB8YrxTL',
+    BTC: 'bc1q3qpfe642dh8hh6kwqs9cnmyjvjmph9r5dezvc9'
+};
+
+// Luarmor config (your real credentials)
+const LUARMOR_API_KEY = 'd0b0e98cac2a9f97c57d90ecfcced9b3dac261a4cb9df0394cea';
+const LUARMOR_PROJECT_ID = '1a0dff82ad83ebab0f53adfc8ed5c7ad';
+const LUARMOR_BASE_URL = `https://api.luarmor.net/v3/projects/${LUARMOR_PROJECT_ID}/users`;
+
+const headers = {
+    'Authorization': LUARMOR_API_KEY,
+    'Content-Type': 'application/json'
+};
+
+// In-memory storage
+let activeSlots = []; // [{ userId, username, expiry: Date, type: 'premium', luarmorRef: null }]
+let auction = {
+    active: true,
+    endTime: null,
+    currentBidPerHour: AUCTION_MIN_BID_PER_HOUR,
+    currentBidderId: null,
+    currentBidderTag: null
+};
+let users = new Map(); // discordId → { balance: number }
+
+// ==================== LUARMOR FUNCTIONS ====================
+async function createLuarmorUser(discordId, hours) {
+    try {
+        const payload = {
+            discord_id: discordId.toString(),   // This links the key to their Discord for your Balloon Notifier script
+        };
+        const res = await axios.post(LUARMOR_BASE_URL, payload, { headers });
+        console.log(`[Luarmor] Key created for ${discordId}`, res.data);
+        return discordId.toString(); // Use Discord ID as reference for later deletion
+    } catch (err) {
+        console.error('[Luarmor Create Error]', err.response?.data || err.message);
+        const logChannel = client.channels.cache.get(LOG_CHANNEL_ID);
+        if (logChannel) logChannel.send(`❌ Failed to create Luarmor key for <@${discordId}>`);
+        return null;
+    }
+}
+
+async function deleteLuarmorUser(ref) {
+    try {
+        await axios.delete(`${LUARMOR_BASE_URL}/${ref}`, { headers });
+        console.log(`[Luarmor] Key revoked for ${ref}`);
+    } catch (err) {
+        console.error('[Luarmor Delete Error]', err.response?.data || err.message);
+    }
+}
+
+// Helper functions
+function timeLeft(expiry) {
+    const diff = expiry.getTime() - Date.now();
+    if (diff <= 0) return 'EXPIRED';
+    const h = Math.floor(diff / 3600000);
+    const m = Math.floor((diff % 3600000) / 60000);
+    return `${h}h${m}m left`;
+}
+
+async function updatePanel(channel) {
+    const messages = await channel.messages.fetch({ limit: 20 });
+    const panelMsg = messages.find(m => m.author.id === client.user.id && m.embeds[0]?.title?.includes('Slots Panel'));
+    if (!panelMsg) return;
+
+    const available = MAX_PREMIUM_SLOTS + 1 - activeSlots.length;
+    const premiumList = activeSlots.filter(s => s.type === 'premium')
+        .map((s, i) => `${i+1}. <@${s.userId}> — ${timeLeft(s.expiry)}`)
+        .join('\n') || 'None';
+
+    const embed = new EmbedBuilder()
+        .setTitle('🔒 Slots Panel')
+        .setColor(0x2b2d31)
+        .setDescription(`**Slots: ${activeSlots.length} / 5**\n**Available: ${available}**`)
+        .addFields(
+            { name: 'Premium Slots', value: premiumList, inline: false },
+            { name: 'Pricing', value: `**$${PREMIUM_PRICE_PER_HOUR}/hour • Min ${MIN_HOURS} hours**`, inline: false },
+            { name: '────────────────────', value: `**AUCTION SLOT (2 Hour Slot)** — 💎 OPEN\nMin bid $${AUCTION_MIN_BID_PER_HOUR}/hr → $${AUCTION_MIN_BID_PER_HOUR * AUCTION_SLOT_DURATION_HOURS} total`, inline: false }
+        )
+        .setFooter({ text: 'Luararmor Rentals | Auto-updates every minute' });
+
+    const row1 = new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId('buy').setLabel('Buy').setStyle(ButtonStyle.Success),
+        new ButtonBuilder().setCustomId('extend').setLabel('Extend').setStyle(ButtonStyle.Primary),
+        new ButtonBuilder().setCustomId('balance').setLabel('Balance').setStyle(ButtonStyle.Secondary)
+    );
+
+    const row2 = new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId('bid').setLabel('Bid Now!').setStyle(ButtonStyle.Danger).setEmoji('🔨')
+    );
+
+    await panelMsg.edit({ embeds: [embed], components: [row1, row2] });
+}
+
+// ==================== BOT START ====================
+client.once('ready', async () => {
+    console.log(`✅ Luarmor Rental Bot is now online and connected to your Luarmor project!`);
+
+    setInterval(async () => {
+        // Expire slots and revoke Luarmor access
+        for (let i = activeSlots.length - 1; i >= 0; i--) {
+            if (activeSlots[i].expiry <= new Date()) {
+                const slot = activeSlots[i];
+                if (slot.luarmorRef) await deleteLuarmorUser(slot.luarmorRef);
+                activeSlots.splice(i, 1);
+            }
+        }
+
+        // Auction end logic
+        if (auction.active && auction.endTime && Date.now() > auction.endTime) {
+            if (auction.currentBidderId) {
+                const totalCost = auction.currentBidPerHour * AUCTION_SLOT_DURATION_HOURS;
+                let userData = users.get(auction.currentBidderId) || { balance: 0 };
+                if (userData.balance >= totalCost) {
+                    userData.balance -= totalCost;
+                    users.set(auction.currentBidderId, userData);
+
+                    const luarmorRef = await createLuarmorUser(auction.currentBidderId, AUCTION_SLOT_DURATION_HOURS);
+
+                    activeSlots.push({
+                        userId: auction.currentBidderId,
+                        username: (await client.users.fetch(auction.currentBidderId)).tag,
+                        expiry: new Date(Date.now() + AUCTION_SLOT_DURATION_HOURS * 3600000),
+                        type: 'premium',
+                        luarmorRef
+                    });
+
+                    const logChannel = client.channels.cache.get(LOG_CHANNEL_ID);
+                    if (logChannel) logChannel.send(`🎉 **Auction won** by <@${auction.currentBidderId}> — $${totalCost} | Luarmor key created`);
+                }
+            }
+            // Reset auction
+            auction.endTime = Date.now() + AUCTION_DURATION_MINUTES * 60000;
+            auction.currentBidPerHour = AUCTION_MIN_BID_PER_HOUR;
+            auction.currentBidderId = null;
+            auction.currentBidderTag = null;
+        }
+
+        const channel = client.channels.cache.get(PRIVATE_CHANNEL_ID);
+        if (channel) await updatePanel(channel);
+    }, 60000);
+});
+
+// ==================== INTERACTIONS ====================
+client.on('interactionCreate', async interaction => {
+    if (!interaction.isCommand() && !interaction.isButton() && !interaction.isModalSubmit()) return;
+
+    const userId = interaction.user.id;
+    let userData = users.get(userId) || { balance: 0 };
+    users.set(userId, userData);
+
+    // === SETUP PANEL COMMAND ===
+    if (interaction.isCommand() && interaction.commandName === 'setup-panel') {
+        if (interaction.channel.id !== PRIVATE_CHANNEL_ID) {
+            return interaction.reply({ content: '❌ Run this only in the private rental channel!', ephemeral: true });
+        }
+
+        const embed = new EmbedBuilder()
+            .setTitle('🔒 Slots Panel')
+            .setColor(0x2b2d31)
+            .setDescription('**Slots: 0 / 5**\n**Available: 5**')
+            .addFields(
+                { name: 'Premium Slots', value: 'None', inline: false },
+                { name: 'Pricing', value: `**$${PREMIUM_PRICE_PER_HOUR}/hour • Min ${MIN_HOURS} hours**`, inline: false },
+                { name: '────────────────────', value: `**AUCTION SLOT (2 Hour Slot)** — 💎 OPEN\nMin bid $${AUCTION_MIN_BID_PER_HOUR}/hr → $${AUCTION_MIN_BID_PER_HOUR * AUCTION_SLOT_DURATION_HOURS} total`, inline: false }
+            )
+            .setFooter({ text: 'Luararmor Rentals | Auto-updates every minute' });
+
+        const row1 = new ActionRowBuilder().addComponents(
+            new ButtonBuilder().setCustomId('buy').setLabel('Buy').setStyle(ButtonStyle.Success),
+            new ButtonBuilder().setCustomId('extend').setLabel('Extend').setStyle(ButtonStyle.Primary),
+            new ButtonBuilder().setCustomId('balance').setLabel('Balance').setStyle(ButtonStyle.Secondary)
+        );
+        const row2 = new ActionRowBuilder().addComponents(
+            new ButtonBuilder().setCustomId('bid').setLabel('Bid Now!').setStyle(ButtonStyle.Danger).setEmoji('🔨')
+        );
+
+        await interaction.channel.send({ embeds: [embed], components: [row1, row2] });
+        await interaction.reply({ content: '✅ Slots panel created and live!', ephemeral: true });
+
+        auction.endTime = Date.now() + AUCTION_DURATION_MINUTES * 60000;
+    }
+
+    // === BUTTON HANDLERS ===
+    if (interaction.isButton()) {
+        if (interaction.customId === 'buy') {
+            const premiumCount = activeSlots.filter(s => s.type === 'premium').length;
+            if (premiumCount >= MAX_PREMIUM_SLOTS) {
+                return interaction.reply({ content: '❌ No premium slots available right now.', ephemeral: true });
+            }
+
+            const modal = new ModalBuilder().setCustomId('buy_modal').setTitle('Buy New Slot');
+            const input = new TextInputBuilder()
+                .setCustomId('hours')
+                .setLabel(`How many hours? (min ${MIN_HOURS})`)
+                .setStyle(TextInputStyle.Short)
+                .setPlaceholder('Example: 3 or 5')
+                .setRequired(true);
+            modal.addComponents(new ActionRowBuilder().addComponents(input));
+            await interaction.showModal(modal);
+        }
+
+        else if (interaction.customId === 'extend') {
+            const hasSlot = activeSlots.some(s => s.userId === userId);
+            if (!hasSlot) {
+                return interaction.reply({ content: '❌ You don\'t have an active slot. Use **Buy** first.', ephemeral: true });
+            }
+
+            const modal = new ModalBuilder().setCustomId('extend_modal').setTitle('Extend Your Slot');
+            const input = new TextInputBuilder()
+                .setCustomId('hours')
+                .setLabel(`How many hours to extend? (min ${MIN_HOURS})`)
+                .setStyle(TextInputStyle.Short)
+                .setRequired(true);
+            modal.addComponents(new ActionRowBuilder().addComponents(input));
+            await interaction.showModal(modal);
+        }
+
+        else if (interaction.customId === 'balance') {
+            const embed = new EmbedBuilder()
+                .setTitle('💰 Your Balance')
+                .setDescription(`**Your balance:** $${userData.balance.toFixed(2)}`)
+                .setColor(0x00ff00);
+
+            const row = new ActionRowBuilder().addComponents(
+                new ButtonBuilder().setCustomId('add_ltc').setLabel('LTC').setStyle(ButtonStyle.Success).setEmoji('💎'),
+                new ButtonBuilder().setCustomId('add_btc').setLabel('BTC').setStyle(ButtonStyle.Success).setEmoji('₿')
+            );
+            await interaction.reply({ embeds: [embed], components: [row], ephemeral: true });
+        }
+
+        else if (interaction.customId === 'bid') {
+            if (!auction.active) return interaction.reply({ content: '❌ Auction is currently closed.', ephemeral: true });
+
+            const modal = new ModalBuilder().setCustomId('bid_modal').setTitle('Place Auction Bid');
+            const input = new TextInputBuilder()
+                .setCustomId('bid_per_hour')
+                .setLabel(`Bid per hour (min $${AUCTION_MIN_BID_PER_HOUR})`)
+                .setStyle(TextInputStyle.Short)
+                .setRequired(true);
+            modal.addComponents(new ActionRowBuilder().addComponents(input));
+            await interaction.showModal(modal);
+        }
+
+        else if (interaction.customId === 'add_ltc' || interaction.customId === 'add_btc') {
+            const currency = interaction.customId === 'add_ltc' ? 'LTC' : 'BTC';
+            const addr = WALLETS[currency];
+            const embed = new EmbedBuilder()
+                .setTitle(`💎 Add Balance via ${currency}`)
+                .setDescription(`Send any amount of ${currency} to:\n\`${addr}\`\n\nAfter sending, reply in this chat with your TX ID or screenshot.\nAdmin will verify and add your balance using /addbalance.`)
+                .setColor(0x00ff88);
+            await interaction.reply({ embeds: [embed], ephemeral: true });
+
+            const logChannel = client.channels.cache.get(LOG_CHANNEL_ID);
+            if (logChannel) logChannel.send(`🪙 **Crypto top-up request**\nUser: <@${userId}>\nCurrency: ${currency}\nAddress: \`${addr}\``);
+        }
+    }
+
+    // === MODAL SUBMISSIONS ===
+    if (interaction.isModalSubmit()) {
+        if (interaction.customId === 'buy_modal') {
+            const hours = parseFloat(interaction.fields.getTextInputValue('hours'));
+            if (isNaN(hours) || hours < MIN_HOURS) {
+                return interaction.reply({ content: `❌ Minimum ${MIN_HOURS} hours required.`, ephemeral: true });
+            }
+            const cost = hours * PREMIUM_PRICE_PER_HOUR;
+            if (userData.balance < cost) {
+                return interaction.reply({ content: `❌ You need at least $${cost} (you have $${userData.balance}). Use **Balance** → Crypto to add funds.`, ephemeral: true });
+            }
+
+            userData.balance -= cost;
+            const luarmorRef = await createLuarmorUser(userId, hours);
+
+            activeSlots.push({
+                userId,
+                username: interaction.user.tag,
+                expiry: new Date(Date.now() + hours * 3600000),
+                type: 'premium',
+                luarmorRef
+            });
+
+            await interaction.reply({ content: `✅ **Success!** You bought ${hours} hours for $${cost}. Your Luarmor key has been created.`, ephemeral: true });
+            const channel = client.channels.cache.get(PRIVATE_CHANNEL_ID);
+            if (channel) await updatePanel(channel);
+        }
+
+        else if (interaction.customId === 'extend_modal') {
+            const hours = parseFloat(interaction.fields.getTextInputValue('hours'));
+            if (isNaN(hours) || hours < MIN_HOURS) {
+                return interaction.reply({ content: `❌ Minimum ${MIN_HOURS} hours required.`, ephemeral: true });
+            }
+            const cost = hours * PREMIUM_PRICE_PER_HOUR;
+            if (userData.balance < cost) {
+                return interaction.reply({ content: `❌ Insufficient balance.`, ephemeral: true });
+            }
+
+            userData.balance -= cost;
+            const slot = activeSlots.find(s => s.userId === userId);
+            if (slot) slot.expiry = new Date(slot.expiry.getTime() + hours * 3600000);
+
+            await interaction.reply({ content: `✅ **Extended** by ${hours} hours for $${cost}.`, ephemeral: true });
+            const channel = client.channels.cache.get(PRIVATE_CHANNEL_ID);
+            if (channel) await updatePanel(channel);
+        }
+
+        else if (interaction.customId === 'bid_modal') {
+            const bid = parseFloat(interaction.fields.getTextInputValue('bid_per_hour'));
+            if (isNaN(bid) || bid < AUCTION_MIN_BID_PER_HOUR) {
+                return interaction.reply({ content: `❌ Minimum bid is $${AUCTION_MIN_BID_PER_HOUR}/hr.`, ephemeral: true });
+            }
+            if (bid <= auction.currentBidPerHour) {
+                return interaction.reply({ content: `❌ Your bid must be higher than current $${auction.currentBidPerHour}/hr.`, ephemeral: true });
+            }
+
+            auction.currentBidPerHour = bid;
+            auction.currentBidderId = userId;
+            auction.currentBidderTag = interaction.user.tag;
+
+            await interaction.reply({ content: `✅ **Bid placed!** $${bid}/hr ($${bid * AUCTION_SLOT_DURATION_HOURS} total for 2h).`, ephemeral: true });
+            const channel = client.channels.cache.get(PRIVATE_CHANNEL_ID);
+            if (channel) await updatePanel(channel);
+        }
+    }
+
+    // === ADMIN COMMAND ===
+    if (interaction.isCommand() && interaction.commandName === 'addbalance') {
+        if (!interaction.memberPermissions.has('Administrator')) {
+            return interaction.reply({ content: '❌ Admin only.', ephemeral: true });
+        }
+        const target = interaction.options.getUser('user');
+        const amount = interaction.options.getNumber('amount');
+
+        let data = users.get(target.id) || { balance: 0 };
+        data.balance += amount;
+        users.set(target.id, data);
+
+        await interaction.reply({ content: `✅ Added $${amount} to <@${target.id}>. New balance: $${data.balance}`, ephemeral: true });
+
+        const logChannel = client.channels.cache.get(LOG_CHANNEL_ID);
+        if (logChannel) logChannel.send(`💰 **Admin added balance**\nUser: <@${target.id}>\nAmount: $${amount}`);
+    }
+});
+
+client.login(process.env.DISCORD_TOKEN=MTQ5MDgwMjgxMzgwNTEzNDAyNg.GOw3XX.vdt3FGJbx2W06qyBzwa9TmpDiIN9_xKbh1XmfE);
